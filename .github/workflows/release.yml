@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -v ./...
+      - name: Build release binary and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -trimpath -ldflags="-H windowsgui -s -w" -o dist/pinghost.exe .
+          go build -trimpath -o dist/pinghost-debug.exe .
+          $ver = (& ./dist/pinghost-debug.exe --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $ver) { throw "Version check failed" }
+          Remove-Item -Force dist/pinghost-debug.exe
+          $hash = (Get-FileHash -LiteralPath dist/pinghost.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath dist/SHA256SUMS.txt -Value "$hash  pinghost.exe" -NoNewline
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -cnotmatch '^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$') {
+            throw "Invalid release tag: $env:GITHUB_REF"
+          }
+          $tag = $Matches[1]
+          gh release view $tag --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release $tag already exists."
+          }
+          $bt = [char]96
+          $notes = @(
+            "## PinGhost $tag (Windows x64)"
+            ""
+            "- **Portable single executable:** download ${bt}pinghost.exe${bt} and run it directly (no installer, no Go, no AutoHotkey, no .NET)."
+            "- **Default hotkeys:** ${bt}Ctrl+Alt+T${bt} (Pin Always-on-Top), ${bt}Ctrl+Alt+G${bt} (Ghost Click-Through), ${bt}Ctrl+Alt+Up/Down${bt} (Opacity), ${bt}Ctrl+Alt+R${bt} (Restore All)."
+            "- **Floating Ghost capsule:** click ${bt}-${bt} / ${bt}+${bt} / ${bt}Ghost${bt} / ${bt}x${bt} above any pinned window even while click-through is enabled."
+          ) -join "`n"
+          $notes | Set-Content -LiteralPath dist/RELEASE_NOTES.md -Encoding UTF8
+          gh release create $tag dist/pinghost.exe dist/SHA256SUMS.txt --verify-tag --title "PinGhost $tag" --notes-file dist/RELEASE_NOTES.md
+          if ($LASTEXITCODE -ne 0) { throw "Release creation failed." }
